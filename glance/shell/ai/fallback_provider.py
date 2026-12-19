@@ -130,14 +130,20 @@ class FallbackProvider(BaseLLMProvider):
                 self._failed(e, exc, entries[i + 1] if i + 1 < len(entries) else None)
         raise last or RuntimeError("Every AI provider is busy right now. Try again in a moment.")
 
+    async def desktop_reply(self, **kwargs):
+        return await self.complete(**kwargs, desktop=True)
+
     async def complete(self, user_text: str, screenshots_b64: List[str], history: List[Message],
-                       system_prompt: str, model: str | None = None) -> str:
+                       system_prompt: str, model: str | None = None, *, desktop=False) -> str:
         entries = self._entries()
         last: Exception | None = None
         for i, e in enumerate(entries):
             m = model if e[0] == self._names[0] else None
             try:
                 prov = self._get(*e)
+                if desktop and hasattr(prov, "desktop_reply"):
+                    return await prov.desktop_reply(user_text, screenshots_b64, history,
+                                                    system_prompt, m)
                 if hasattr(prov, "complete"):
                     return await prov.complete(user_text, screenshots_b64, history,
                                                system_prompt, m)

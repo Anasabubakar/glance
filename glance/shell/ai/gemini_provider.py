@@ -200,6 +200,7 @@ class GeminiProvider(BaseLLMProvider):
         history: List[Message],
         system_prompt: str,
         model: str | None = None,
+        *, desktop=False,
     ) -> AsyncIterator[str]:
         contents = []
         for msg in history:
@@ -217,7 +218,7 @@ class GeminiProvider(BaseLLMProvider):
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             # Spoken replies and UI grounding don't need long "thinking": turning it
             # off cuts roughly 2-3 s from every response. Dropped if a model rejects it.
-            "generationConfig": {"maxOutputTokens": 1024, "temperature": 0.7},
+            "generationConfig": {"maxOutputTokens": 512 if desktop else 1024, "temperature": 0.7},
         }
         # "Thinking" made a one-step screen action take 10-60 s. Plain chat needs none;
         # screenshots get the lowest level (grounding stays accurate, answers in ~2-5 s).
@@ -230,7 +231,7 @@ class GeminiProvider(BaseLLMProvider):
         async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=6, read=30)) as client:
             # Google answers 503 "high demand" in short bursts that hit every model
             # at once; a brief backoff and a second pass rides them out.
-            for attempt in range(2):
+            for attempt in range(1 if desktop else 2):
                 retriable = False
                 queue = _pairs(_order(await _candidates(client, self._api_key, model),
                                       bool(screenshots_b64)), self._keys)[:6]
@@ -306,6 +307,8 @@ class GeminiProvider(BaseLLMProvider):
                             try:
                                 obj = json.loads(data)
                             except json.JSONDecodeError:
+                                if desktop:
+                                    raise GeminiError("Invalid desktop stream event")
                                 continue
                             for cand in obj.get("candidates", []):
                                 for part in cand.get("content", {}).get("parts", []):
@@ -324,7 +327,7 @@ class GeminiProvider(BaseLLMProvider):
                         return
                     finally:
                         await cm.__aexit__(None, None, None)
-                if not retriable:
+                if desktop or not retriable:
                     break
                 await asyncio.sleep(1.5 * (attempt + 1))
         if "HTTP 429" in last_err:
@@ -336,11 +339,25 @@ class GeminiProvider(BaseLLMProvider):
                               f"[{last_err}]")
         raise GeminiError(last_err)
 
+    async def desktop_reply(self, *args, **kwargs):
+        if os.getenv("GLANCE_ACTION_HEDGE") == "1":
+            return await self.complete(*args, **kwargs, hedge_delay=3.0)
+
+        async def collect():
+            return "".join([part async for part in self.stream_response(
+                *args, **kwargs, desktop=True)])
+
+        answer = await asyncio.wait_for(collect(), 40)
+        if not answer.strip():
+            raise GeminiError("Empty desktop response")
+        return answer
+
     async def complete(self, user_text: str, screenshots_b64: List[str], history: List[Message],
                        system_prompt: str, model: str | None = None,
-                       race: int = 2, budget: float = 40.0, max_tokens: int = 512) -> str:
+                       race: int = 2, budget: float = 40.0, max_tokens: int = 512,
+                       hedge_delay: float = 0) -> str:
         """One full answer, as fast as possible: the best `race` healthy models are asked
-        AT THE SAME TIME and the first good answer wins (the rest are cancelled). Free and
+        together unless hedge_delay is set. The first good answer wins (the rest are cancelled). Free and
         preview Gemini models take 3-20 s at random, so the quickest of two is far steadier
         than one. Failed models are replaced at once by the next candidate; gives up after
         `budget` seconds with a clear error instead of retrying for minutes."""
@@ -408,9 +425,11 @@ class GeminiProvider(BaseLLMProvider):
                     seen_models.add(nm); firsts.append((nm, ky))
             queue = firsts + [q for q in queue if q not in firsts]
             running: dict = {}
+            hedge_at = loop.time() + hedge_delay
             try:
                 while True:
-                    while queue and len(running) < race:
+                    delaying = queue and race > 1 and loop.time() < hedge_at
+                    while queue and len(running) < (1 if delaying else race):
                         name, key = queue.pop(0)
                         running[asyncio.ensure_future(one(client, name, key))] = name
                     if not running:
@@ -418,10 +437,12 @@ class GeminiProvider(BaseLLMProvider):
                     left = deadline - loop.time()
                     if left <= 0:
                         break
+                    if delaying and queue:
+                        left = min(left, max(0, hedge_at - loop.time()))
                     done, _ = await asyncio.wait(running, timeout=left,
                                                  return_when=asyncio.FIRST_COMPLETED)
                     if not done:
-                        break
+                        continue
                     for t in done:
                         name = running.pop(t)
                         exc = t.exception()
@@ -434,6 +455,7 @@ class GeminiProvider(BaseLLMProvider):
             finally:
                 for t in running:
                     t.cancel()
+                await asyncio.gather(*running, return_exceptions=True)
         hint = " Wait a minute and try again, or add a key with billing for higher limits." \
             if any("429" in e or "503" in e for e in errors) else ""
         raise GeminiError("Gemini is too busy right now." + hint +

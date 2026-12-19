@@ -27,27 +27,8 @@ from session_log import slog
 from screen.capture import capture_all_screens, no_screen_message
 from ui.panel import AppState
 
-
-
-def _parse_action(full: str):
-    """First JSON action object in a model reply (tolerates fences, prose, lists)."""
-    import json as _json
-    t = (full or "").strip()
-    m = re.search(r"```(?:json)?\s*(.*?)```", t, re.S)
-    if m:
-        t = m.group(1).strip()
-    dec = _json.JSONDecoder()
-    for i, ch in enumerate(t):
-        if ch in "{[":
-            try:
-                obj, _ = dec.raw_decode(t[i:])
-            except ValueError:
-                continue
-            if isinstance(obj, list):
-                obj = next((o for o in obj if isinstance(o, dict) and o.get("action")), None)
-            if isinstance(obj, dict) and obj.get("action"):
-                return obj
-    return None
+from desktop_steps import (cancellable, focused_window, model_reply, parse_action,
+                           ready_frame, select_and_type, timing)
 
 
 _RISKY = re.compile(
@@ -1168,7 +1149,8 @@ class ActionsMixin:
         self.sig_response_chunk.emit(spoken + " ")
         self._emit_state(AppState.SPEAKING)
         try:
-            await self._get_tts().speak(spoken)
+            with timing("speech"):
+                await self._get_tts().speak(spoken)
         except Exception:
             slog("ERROR", "closing TTS failed")
 
@@ -1295,7 +1277,6 @@ class ActionsMixin:
     async def _run_task_generic(self, instruction: str):
         """Fallback computer-use via text-based tool calls for any provider."""
         import base64
-        import json as _json
         from ai.element_locator import _pick_resolution, _resize_jpeg
 
         try:
@@ -1304,14 +1285,16 @@ class ActionsMixin:
             self.sig_error.emit(str(e))
             await self._reply_local("I can't drive the mouse and keyboard right now.")
             return
-        shots = capture_all_screens()
+        with timing("capture"):
+            shots = capture_all_screens()
         if not shots:
             await self._reply_local(no_screen_message())
             return
         tw, th = _pick_resolution(shots[0].width, shots[0].height)
 
-        def grab():
-            s = capture_all_screens()
+        @timing("capture_encode")
+        def grab(s=None):
+            s = capture_all_screens() if s is None else s
             if not s:
                 return None, None
             shot = s[0]
@@ -1354,8 +1337,8 @@ class ActionsMixin:
             'kinds circle, arrow (x,y to x2,y2), underline (x,y,w), text (x,y,"content"))\n'
             '  {"action":"launch_app","name":"notepad","text":"opening notepad"}\n'
             '  {"action":"open_url","target":"gmail","text":"opening email"}\n'
-            '  {"action":"sequence","steps":[{"action":"key","content":"ctrl+t"},{"action":"type","content":"hello"}]}  '
-            '(only keys, typing, launch_app, open_url, wait: several at once, no clicks)\n'
+            '  {"action":"sequence","steps":[{"action":"key","content":"ctrl+a"},{"action":"type","content":"hello"}]}  '
+            '(only ctrl+a then single-line type to replace focused text)\n'
             '  {"action":"done","text":"All done — enjoy!"}\n\n'
             + ("Coordinates use a normalized 1000x1000 grid over the whole screenshot: "
                "x=0 is the left edge, x=1000 the right edge, y=0 the top, y=1000 the "
@@ -1377,7 +1360,8 @@ class ActionsMixin:
         if mem or sk:
             system += "\n\n" + "\n\n".join(x for x in (mem, sk) if x)
 
-        shot, b64 = grab()
+        shot, b64 = grab(shots)
+        del shots
         self._cancel_flag = False
         self._emit_state(AppState.THINKING)
         self._caption(f"On it: {instruction.strip()[:60]}", hold=0)   # acknowledge at once
@@ -1391,26 +1375,21 @@ class ActionsMixin:
                 if self._cancel_flag:
                     await self._say_task("Okay, stopping.")
                     break
-                full = ""
-                _llm = self._get_llm()
-                _utext = instruction if _ == 0 else (
+                focus = focused_window()
+                prompt = instruction if _ == 0 else (
                     (note + " " if note else "") +
                     "Here's the updated screenshot. Continue the task or say done.")
+                if not focus:
+                    prompt += " Use one action only. Do not use sequence."
                 note = ""
-                if hasattr(_llm, "complete"):      # Gemini: race two models, first answer wins
-                    full = await _llm.complete(
-                        user_text=_utext, screenshots_b64=[b64] if b64 else [], history=[],
-                        system_prompt=system, model=cfg.vision_model())
-                else:
-                    async for chunk in _llm.stream_response(
-                        user_text=_utext,
-                        screenshots_b64=[b64] if b64 else [],
-                        history=[],
-                        system_prompt=system,
-                        model=cfg.vision_model(),
-                    ):
-                        full += chunk
-                action = _parse_action(full)
+                with timing("model"):
+                    full = await cancellable(model_reply(
+                        self._get_llm(), user_text=prompt, screenshots_b64=[b64],
+                        history=[], system_prompt=system, model=cfg.vision_model()),
+                        lambda: self._cancel_flag)
+                if self._cancel_flag:
+                    break
+                action = parse_action(full)
                 if action is None:
                     await self._say_task(_speakable(full, "Sorry, I got confused and stopped."))
                     break
@@ -1429,101 +1408,104 @@ class ActionsMixin:
                     await self._say_task("Okay, I won't do that.")
                     break
 
+                if self._cancel_flag:
+                    break
                 if act == "done":
                     await self._say_task(label or "Done.")
                     break
-                elif act in ("triple_click", "middle_click", "hover", "mouse_move"):
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    lx, ly, px, py = to_coords(shot, x, y)
-                    self.sig_point_at.emit(float(lx), float(ly), label)
-                    self._exec_action(actuator, "mouse_move" if act in ("hover", "mouse_move") else act,
-                                      px, py, "")
-                elif act in ("click", "left_click") and action.get("modifiers"):
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    lx, ly, px, py = to_coords(shot, x, y)
-                    self.sig_point_at.emit(float(lx), float(ly), label)
-                    time.sleep(1.0)
-                    slog("ACT", f"click with {action.get('modifiers')} @ ({px},{py})")
-                    actuator.click_with(px, py, str(action.get("modifiers")))
-                elif act == "drag":
-                    f = action.get("from") or [action.get("x", 0), action.get("y", 0)]
-                    t = action.get("to") or [action.get("x2", 0), action.get("y2", 0)]
-                    alx, aly, apx, apy = to_coords(shot, f[0], f[1])
-                    _blx, _bly, bpx, bpy = to_coords(shot, t[0], t[1])
-                    self.sig_point_at.emit(float(alx), float(aly), label or "Dragging")
-                    time.sleep(1.0)
-                    slog("ACT", f"drag ({apx},{apy}) -> ({bpx},{bpy})")
-                    actuator.drag(apx, apy, bpx, bpy)
-                elif act == "draw":
-                    strokes = self._draw_strokes(action, to_coords, shot)
-                    if not strokes:
-                        await self._say_task("I couldn't work out what to draw.")
-                        break
-                    fx, fy = strokes[0][0]
-                    sc = shot.dpi_scale if shot.dpi_scale > 0 else 1.0
-                    self.sig_point_at.emit(float(fx) / sc, float(fy) / sc, label or "Drawing")
-                    time.sleep(1.0)
-                    slog("ACT", f"draw {action.get('shape', 'freehand')} ({len(strokes)} stroke(s))")
-                    actuator.draw(strokes)
-                elif act == "annotate":
-                    self._annotate(action, to_coords, shot, tw)
-                elif act == "sequence":
-                    # several keyboard/typing/launch steps with no clicks: run them back to back
-                    for st in (action.get("steps") or [])[:8]:
-                        sa = str(st.get("action", "")).lower()
-                        self._step_label = st.get("text", "")
-                        if sa == "key":
-                            self._exec_action(actuator, "key", None, None, st.get("content", ""))
-                        elif sa == "type":
-                            self._exec_action(actuator, "type", None, None, st.get("content", ""))
-                        elif sa == "launch_app":
-                            self._caption(st.get("text") or f"Opening {st.get('name', '')}", hold=0.4)
-                            self._launch_app(st.get("name", ""))
-                            await asyncio.sleep(1.2)
-                        elif sa == "open_url":
-                            self._open_url(st.get("target", ""))
-                            await asyncio.sleep(1.8)
-                        elif sa == "wait":
-                            await asyncio.sleep(min(float(st.get("seconds", 1)), 3.0))
-                        await asyncio.sleep(0.25)
-                elif act == "launch_app":
-                    self._caption(label or f"Opening {action.get('name', '')}")
-                    self._launch_app(action.get("name", ""))
-                elif act == "open_url":
-                    self._caption(label or "Opening the page")
-                    self._open_url(action.get("target", ""))
-                elif act in ("click", "left_click"):
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    lx, ly, px, py = to_coords(shot, x, y)
-                    self.sig_point_at.emit(float(lx), float(ly), label)
-                    self._exec_action(actuator, "left_click", px, py, "")
-                elif act == "double_click":
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    lx, ly, px, py = to_coords(shot, x, y)
-                    self.sig_point_at.emit(float(lx), float(ly), label)
-                    self._exec_action(actuator, "double_click", px, py, "")
-                elif act == "right_click":
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    lx, ly, px, py = to_coords(shot, x, y)
-                    self.sig_point_at.emit(float(lx), float(ly), label)
-                    self._exec_action(actuator, "right_click", px, py, "")
-                elif act == "type":
-                    self._exec_action(actuator, "type", None, None, action.get("content", ""))
-                elif act == "key":
-                    self._exec_action(actuator, "key", None, None, action.get("content", ""))
-                elif act == "scroll":
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    _, _, px, py = to_coords(shot, x, y)
-                    self._exec_action(actuator, "scroll", px, py, "")
-                else:
-                    await self._say_task(_speakable(label or full, "Sorry, I couldn't do that."))
+                if focus and focused_window() != focus:
+                    await self._say_task("The window changed, so I stopped.")
                     break
+                with timing("action"):
+                    if act in ("triple_click", "middle_click", "hover", "mouse_move"):
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        lx, ly, px, py = to_coords(shot, x, y)
+                        self.sig_point_at.emit(float(lx), float(ly), label)
+                        self._exec_action(actuator, "mouse_move" if act in ("hover", "mouse_move") else act,
+                                          px, py, "")
+                    elif act in ("click", "left_click") and action.get("modifiers"):
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        lx, ly, px, py = to_coords(shot, x, y)
+                        self.sig_point_at.emit(float(lx), float(ly), label)
+                        await asyncio.sleep(1.0)
+                        if self._cancel_flag:
+                            break
+                        slog("ACT", f"click with {action.get('modifiers')} @ ({px},{py})")
+                        actuator.click_with(px, py, str(action.get("modifiers")))
+                    elif act == "drag":
+                        f = action.get("from") or [action.get("x", 0), action.get("y", 0)]
+                        t = action.get("to") or [action.get("x2", 0), action.get("y2", 0)]
+                        alx, aly, apx, apy = to_coords(shot, f[0], f[1])
+                        _blx, _bly, bpx, bpy = to_coords(shot, t[0], t[1])
+                        self.sig_point_at.emit(float(alx), float(aly), label or "Dragging")
+                        await asyncio.sleep(1.0)
+                        if self._cancel_flag:
+                            break
+                        slog("ACT", f"drag ({apx},{apy}) -> ({bpx},{bpy})")
+                        actuator.drag(apx, apy, bpx, bpy)
+                    elif act == "draw":
+                        strokes = self._draw_strokes(action, to_coords, shot)
+                        if not strokes:
+                            await self._say_task("I couldn't work out what to draw.")
+                            break
+                        fx, fy = strokes[0][0]
+                        sc = shot.dpi_scale if shot.dpi_scale > 0 else 1.0
+                        self.sig_point_at.emit(float(fx) / sc, float(fy) / sc, label or "Drawing")
+                        await asyncio.sleep(1.0)
+                        if self._cancel_flag:
+                            break
+                        slog("ACT", f"draw {action.get('shape', 'freehand')} ({len(strokes)} stroke(s))")
+                        actuator.draw(strokes)
+                    elif act == "annotate":
+                        self._annotate(action, to_coords, shot, tw)
+                    elif act == "sequence":
+                        def execute(step):
+                            self._step_label = step.get("text", "")
+                            self._exec_action(actuator, step["action"], None, None, step["content"])
 
-                opened_url = act == "open_url"
-                await asyncio.sleep(1.8 if opened_url else 0.8)
+                        if not await select_and_type(action["steps"], focus, focused_window,
+                                                     lambda: self._cancel_flag, self._confirm_risky,
+                                                     execute):
+                            await self._say_task("I stopped before finishing the sequence.")
+                            break
+                    elif act == "launch_app":
+                        self._caption(label or f"Opening {action.get('name', '')}")
+                        self._launch_app(action.get("name", ""))
+                    elif act == "open_url":
+                        self._caption(label or "Opening the page")
+                        self._open_url(action.get("target", ""))
+                    elif act in ("click", "left_click"):
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        lx, ly, px, py = to_coords(shot, x, y)
+                        self.sig_point_at.emit(float(lx), float(ly), label)
+                        self._exec_action(actuator, "left_click", px, py, "")
+                    elif act == "double_click":
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        lx, ly, px, py = to_coords(shot, x, y)
+                        self.sig_point_at.emit(float(lx), float(ly), label)
+                        self._exec_action(actuator, "double_click", px, py, "")
+                    elif act == "right_click":
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        lx, ly, px, py = to_coords(shot, x, y)
+                        self.sig_point_at.emit(float(lx), float(ly), label)
+                        self._exec_action(actuator, "right_click", px, py, "")
+                    elif act == "type":
+                        self._exec_action(actuator, "type", None, None, action.get("content", ""))
+                    elif act == "key":
+                        self._exec_action(actuator, "key", None, None, action.get("content", ""))
+                    elif act == "scroll":
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        _, _, px, py = to_coords(shot, x, y)
+                        self._exec_action(actuator, "scroll", px, py, "")
+                    else:
+                        await self._say_task(_speakable(label or full, "Sorry, I couldn't do that."))
+                        break
+
                 _prev = b64
-                shot, b64 = grab()
-                if shot is None:
+                with timing("readiness"):
+                    shot, b64 = await ready_frame(grab, _prev, _screen_changed,
+                                                 lambda: self._cancel_flag, act == "open_url")
+                if shot is None or self._cancel_flag:
                     break
                 # Verify: a click/key that changed nothing did not work. Tell the model,
                 # and stop honestly rather than repeating it.
